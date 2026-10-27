@@ -311,6 +311,7 @@ def import_booklore(store: LibraryStore, export_path: Path, *, owner_by_user_id:
                 "Statistics": state.get("statistics") or {},
                 "StatusInfo": state.get("status_info") or {},
             }
+            blob = {k: v for k, v in blob.items() if v not in (None, "null", "")}
             received = _parse_time(state.get("last_modified")) or now
             conn.execute(
                 "INSERT OR REPLACE INTO kobo_state(owner, book_id, state, received_at, sent_at) VALUES(?,?,?,?,?)",

@@ -167,7 +167,8 @@ def create_kobo_blueprint(service: LibraryService) -> Blueprint:
 
     def reading_state(owner: str, book: dict, *, mark_sent: bool) -> dict:
         row = store.kobo_state_get(owner, book["id"])
-        state = dict(row["state"]) if row else {}
+        # BookLore stored some unset timestamps as the text "null".
+        state = {k: v for k, v in (row["state"] if row else {}).items() if v not in (None, "null", "")}
         now = kobo_time()
         state.setdefault("EntitlementId", str(book["id"]))
         state.setdefault("Created", kobo_time(book["added_at"]))
