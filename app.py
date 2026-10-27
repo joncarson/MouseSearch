@@ -48,6 +48,13 @@ RAPIDFUZZ_AVAILABLE = fuzz is not None
 from clients import get_torrent_client, get_client_display_name, get_available_clients
 from hashing import calculate_torrent_hash_from_url, calculate_torrent_hash_from_bytes
 from hardcover.client import HardcoverAPIError, HardcoverClient
+from library import (
+    LibraryService,
+    create_kobo_blueprint,
+    create_kosync_blueprint,
+    create_opds_blueprint,
+    create_web_blueprint,
+)
 from hardcover.resolver import HardcoverBatchRunner, HardcoverEnrichmentConfig, HardcoverResolver
 
 # --- SCHEDULER AND STATE SETUP ---
@@ -841,6 +848,22 @@ async def startup():
     
     refresh_scheduled_search_jobs()
 
+    if LIBRARY is not None:
+        try:
+            LIBRARY.maybe_import_booklore()
+        except Exception as exc:
+            app.logger.error(f"[LIBRARY] BookLore import failed: {exc}")
+        scheduler.add_job(
+            scan_library_job,
+            'interval',
+            minutes=LIBRARY_SCAN_INTERVAL_MINUTES,
+            id='library_scan_job',
+            replace_existing=True,
+            misfire_grace_time=600,
+        )
+        scheduler.add_job(scan_library_job, 'date', run_date=datetime.now() + timedelta(seconds=3),
+                          id='initial_library_scan_job', replace_existing=True)
+
     if not scheduler.running:
         scheduler.start()
         app.logger.debug("AsyncIOScheduler started")
@@ -959,6 +982,9 @@ def _sanitize_query_args():
     return joined
 
 
+KOBO_TOKEN_IN_PATH = re.compile(r"^/api/kobo/[^/]+")
+
+
 def _should_skip_http_log(path):
     if path in HTTP_LOG_QUIET_PATHS and not LOG_HTTP_REQUESTS_INCLUDE_EVENTS:
         return True
@@ -987,6 +1013,8 @@ async def _log_http_request(response):
     path = request.path or "/"
     if _should_skip_http_log(path):
         return response
+    # The Kobo sync token is a credential that lives in the URL path.
+    path = KOBO_TOKEN_IN_PATH.sub("/api/kobo/<token>", path)
 
     started = getattr(g, "request_started_at", None)
     duration_ms = (time.monotonic() - started) * 1000 if started else 0.0
@@ -6783,6 +6811,8 @@ async def _perform_organization(hash_val: str, *, require_stable_source: bool = 
     
     metadata[hash_val]['status'] = 'organized'
     save_database(metadata)
+    if LIBRARY is not None:
+        app.add_background_task(scan_library_job)
     
     # User-friendly success message
     title = torrent_meta.get('title', 'Unknown')
@@ -7478,6 +7508,120 @@ async def api_run_scheduled_search(search_id):
     summary = await run_scheduled_search(search_id, manual=True)
     status_code = 200 if summary["status"] in ("ok", "partial", "already_running") else 400
     return jsonify(summary), status_code
+
+
+
+# --- BOOK LIBRARY ---
+# The ebook library list (/library) plus the e-reader services BookLore used to
+# provide, on BookLore's URLs: KOSync (/api/koreader), OPDS (/api/v1/opds) and
+# Kobo store sync (/api/kobo/<token>).
+LIBRARY_PATH = Path(os.getenv("LIBRARY_PATH", "/downloads/media/books"))
+LIBRARY_SCAN_INTERVAL_MINUTES = max(5, parse_int_like(os.getenv("LIBRARY_SCAN_INTERVAL_MINUTES")) or 30)
+LIBRARY = None
+if parse_bool_env(os.getenv("LIBRARY_ENABLED"), default=LIBRARY_PATH.is_dir()):
+    LIBRARY = LibraryService(
+        data_path=DATA_PATH,
+        root=LIBRARY_PATH,
+        default_owner=os.getenv("LIBRARY_OWNER", "jonc"),
+    )
+
+
+async def scan_library_job():
+    if LIBRARY is None:
+        return
+    try:
+        await LIBRARY.scan()
+    except Exception as exc:
+        app.logger.error(f"[LIBRARY] Scan failed: {exc}")
+
+
+def library_download_metadata() -> dict:
+    """Book folder (relative to the library) -> what MouseSearch knew when it grabbed it."""
+    result = {}
+    library_root = LIBRARY_PATH.resolve()
+    template = str(app.config.get("REL_PATH_TEMPLATE") or FALLBACK_CONFIG["REL_PATH_TEMPLATE"])
+    for entry in load_database().values():
+        if entry.get("status") != "organized":
+            continue
+        root = str(entry.get("custom_destination_path") or ORGANIZED_PATH or "").strip()
+        try:
+            if not root or Path(root).resolve() != library_root:
+                continue
+        except OSError:
+            continue
+        tokens = relative_path_tokens_from_metadata(entry)
+        rel = str(entry.get("custom_relative_path") or "").strip("/\\")
+        if not rel:
+            rel = build_relative_path_from_template(template, tokens)
+        if not rel:
+            rel = f"{tokens['{Author}']}/{tokens['{Title}']}"
+        meta = {"title": html.unescape(str(entry.get("title") or "")).strip()}
+        author = html.unescape(str(entry.get("author") or "")).strip()
+        if author:
+            meta["authors"] = [a.strip() for a in author.split(",") if a.strip()]
+        series = tokens.get("{Series}")
+        raw_series = entry.get("series_info")
+        if isinstance(raw_series, str):
+            raw_series = parse_series_info(raw_series)
+        if isinstance(raw_series, dict) and raw_series:
+            first = list(raw_series.values())[0]
+            if isinstance(first, (list, tuple)) and first:
+                series = html.unescape(str(first[0] or "")).strip()
+                try:
+                    meta["series_index"] = float(first[2] if len(first) > 2 and first[2] is not None else first[1])
+                except (TypeError, ValueError, IndexError):
+                    pass
+        if series:
+            meta["series"] = series
+        result[rel] = meta
+    return result
+
+
+def pick_kindle_file(book: dict, settings: dict) -> Path | None:
+    by_format = {entry["format"]: entry for entry in book["formats"]}
+    for fmt in settings["formats"]:
+        entry = by_format.get(fmt)
+        if entry:
+            return LIBRARY.path_of(entry["file"])
+    return None
+
+
+async def send_library_book_to_kindle(book: dict) -> tuple[bool, str]:
+    settings = build_send_to_kindle_settings()
+    problem = validate_send_to_kindle_settings(settings)
+    if problem:
+        return False, problem
+    path = pick_kindle_file(book, settings)
+    if path is None:
+        return False, f"No Kindle-friendly file ({', '.join(settings['formats'])}) for '{book['title']}'."
+    size = path.stat().st_size
+    if settings["max_bytes"] is not None and size > settings["max_bytes"]:
+        return False, f"{path.name} is {size / 1048576:.1f} MB, over the {settings['max_attachment_mb']:g} MB mail limit."
+    payload = {
+        "subject": book["title"],
+        "body": f"{book['title']} by {', '.join(book['authors']) or 'Unknown'}, sent from MouseSearch.",
+        "attachment": path,
+    }
+    try:
+        await asyncio.to_thread(_deliver_kindle_messages, settings, [payload])
+    except Exception as exc:
+        app.logger.error(f"[KINDLE] Library send of {book['id']} failed: {exc}")
+        return False, f"Sending failed: {exc}"
+    recipients = ", ".join(settings["recipients"])
+    app.logger.info(f"[KINDLE] Sent library book '{book['title']}' ({path.name}) to {recipients}")
+    return True, f"Sent '{book['title']}' to {recipients}."
+
+
+if LIBRARY is not None:
+    LIBRARY.download_metadata = library_download_metadata
+    app.register_blueprint(create_web_blueprint(
+        LIBRARY,
+        send_to_kindle=send_library_book_to_kindle,
+        kindle_enabled=lambda: bool(app.config.get("SEND_TO_KINDLE_ENABLED")),
+    ))
+    app.register_blueprint(create_kosync_blueprint(LIBRARY))
+    app.register_blueprint(create_opds_blueprint(LIBRARY))
+    app.register_blueprint(create_kobo_blueprint(LIBRARY))
 
 
 if __name__ == "__main__":

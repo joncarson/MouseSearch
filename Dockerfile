@@ -19,6 +19,7 @@ COPY static ./static
 COPY templates ./templates
 COPY clients ./clients
 COPY hardcover ./hardcover
+COPY library ./library
 
 COPY version.txt ./version.txt
 

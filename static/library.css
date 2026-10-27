@@ -1,0 +1,63 @@
+.library-table .cover-col {
+  width: 44px;
+}
+
+.library-table img.cover {
+  width: 36px;
+  height: 54px;
+  object-fit: cover;
+  border-radius: 3px;
+  background: var(--bs-secondary-bg);
+}
+
+.library-table .cover-missing {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 54px;
+  border-radius: 3px;
+  background: var(--bs-secondary-bg);
+  color: var(--bs-secondary-color);
+}
+
+.library-table th.sortable {
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.library-table th.sortable.active::after {
+  content: " \25BE";
+}
+
+.library-table th.sortable.active.asc::after {
+  content: " \25B4";
+}
+
+.library-table .book-title {
+  font-weight: 500;
+}
+
+.library-table .book-sub {
+  font-size: 0.8rem;
+  color: var(--bs-secondary-color);
+}
+
+.library-table td {
+  font-size: 0.9rem;
+}
+
+.library-table .sync-toggle {
+  transform: scale(1.25);
+  cursor: pointer;
+}
+
+.library-table .progress {
+  height: 6px;
+  width: 70px;
+}
+
+.library-table .actions {
+  white-space: nowrap;
+}
