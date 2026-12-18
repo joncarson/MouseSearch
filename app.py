@@ -1227,6 +1227,12 @@ LOCAL_TORRENT_DOWNLOAD_PATH = None
 REMOTE_TORRENT_DOWNLOAD_PATH = None
 
 
+# MAM's search endpoint (loadSearchJSONbasic.php) can take 10-30 s when MAM is
+# under load (2026-12-18: 7-15 s just to answer 403), well past the 15 s client
+# default. Searches get a longer read timeout; everything else keeps the default.
+MAM_SEARCH_TIMEOUT = Timeout(connect=5.0, read=45.0, write=15.0, pool=None)
+
+
 def build_shared_async_client(*, proxy: str | None = None, timeout: Timeout | None = None) -> httpx.AsyncClient:
     transport = AsyncHTTPTransport(http2=True, retries=2)
     limits = Limits(max_connections=200, max_keepalive_connections=50, keepalive_expiry=120.0)
@@ -5540,6 +5546,7 @@ async def mam_search():
             f"{app.config['MAM_API_URL']}/tor/js/loadSearchJSONbasic.php",
             params=params,
             headers=headers,
+            timeout=MAM_SEARCH_TIMEOUT,
         )
         response.raise_for_status()
         json_data = response.json()
@@ -7307,6 +7314,7 @@ async def _run_scheduled_search_inner(sdef: dict, summary: dict, *, manual: bool
             f"{app.config['MAM_API_URL']}/tor/js/loadSearchJSONbasic.php",
             params=params,
             headers=headers,
+            timeout=MAM_SEARCH_TIMEOUT,
         )
         response.raise_for_status()
         results = response.json().get("data", [])
